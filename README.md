@@ -2,47 +2,37 @@
 
 A Curator plugin verifying Atrium Constitution **Principle 3 (Citation Chain Preservation)**: information that originated in a sourced document maintains a chain back to that source through every transformation.
 
-**Status:** v0.1.0a0 (alpha) — scaffolding only. P1 implementation pending. DMs ratified 2026-05-08.
-**Authority:** Subordinate to [Atrium](https://github.com/KULawHawk/Atrium) `CONSTITUTION.md` v0.2.
+**Status:** v0.1.0 (Beta) — first functional release. Sweep + CLI + audit emission shipped 2026-05-08. 34/34 unit tests passing.
+**Authority:** Subordinate to [Atrium](https://github.com/KULawHawk/Atrium) `CONSTITUTION.md` v0.3.
 **Companion plugins:** [`curatorplug-atrium-safety`](https://github.com/KULawHawk/curatorplug-atrium-safety) (Principle 2: Hash-Verify-Before-Move).
 
----
+## Status: v0.1.0 (Beta)
 
-## What this plugin does (when complete)
+First functional release. The deferred-sweep model is implemented end-to-end:
 
-The Atrium Constitution Principle 3 says lineage chains must survive every transformation. Curator's `MigrationService` already creates `lineage_edges` rows for cross-source moves and renames, but:
+- Sweep walks Curator's audit log + lineage repo to find files with migration events but no inbound lineage edges.
+- `curator-citation` CLI provides `sweep`, `status`, and `version` subcommands.
+- All emissions go to Curator's audit log under `actor='curatorplug.atrium_citation'` per DM-4 RATIFIED.
+- 34/34 unit tests pass: 13 sweep tests + 8 audit-emission tests + 7 CLI tests + 6 smoke tests.
 
-1. There's no enforcement that *third-party* code paths bypassing `MigrationService` create the corresponding lineage edge.
-2. There's no observability — the user has no answer to "show me every cross-source write in the last week without a corresponding lineage edge."
+### Quick start
 
-This plugin closes those gaps via:
+```powershell
+curator-citation sweep            # run a sweep, print findings
+curator-citation sweep --quiet    # summary only, suppress per-gap detail
+curator-citation sweep --no-audit # don't emit audit events (read-only mode)
+curator-citation status           # show recent sweep audit events without rerunning
+curator-citation --help           # full command listing
+```
 
-- **Observation-only post-write hook** that records cross-source writes (advisory, never refuses — per DM-1 RATIFIED).
-- **Deferred sweep CLI** (`curator citation sweep`) that retrospectively identifies citation gaps (DM-3 RATIFIED).
-- **Audit emission** to Curator's existing audit log under `actor='curatorplug.atrium_citation'` (DM-4 RATIFIED).
+Exit codes: `0` (no findings), `1` (gaps found), `2` (errors during sweep).
 
-The plugin is **strictly additive** — installing it never breaks a working Curator installation. Uninstalling reverts to current behavior.
+### What's still pending (v0.2+)
 
----
-
-## Status: v0.1.0a0 alpha (scaffolding-only)
-
-This release contains the package skeleton, hookimpl method signatures, and DM-ratified design. **No real verification logic yet.** The hookimpl methods log "P1 stub" markers when invoked.
-
-### What works in v0.1.0a0
-
-- The plugin loads via setuptools entry point and registers with Curator's plugin manager.
-- `curator_plugin_init` captures the plugin manager reference.
-- `curator_source_write_post` accepts hook calls without raising.
-- The package is structurally complete: pyproject.toml + namespace package + tests + DESIGN.md + CHANGELOG.
-
-### What's coming in v0.1.0 (P1 cycle)
-
-- Cross-source detection state machine (DM-2 option ii) listening to `migration.*` audit events.
-- Deferred sweep implementation that walks `file_repo` + `lineage_repo` to find gaps.
-- `curator citation sweep` and `curator citation status` CLI subcommands.
-- Audit emission for `compliance.citation_sweep_started`, `compliance.citation_gap`, `compliance.citation_sweep_completed`.
-- Real unit tests beyond the scaffolding smoke tests.
+- Cross-source detection refinement. The current sweep treats every migration event as needing lineage; same-source moves may produce false positives. Once Curator's audit log carries an explicit `cross_source` flag in `migration.move`/`migration.copy` details, the sweep can filter to true cross-source events only (closer to DM-2's stated scope).
+- Real-time enforcement option (toggle, default off). v0.1's `curator_source_write_post` hook is scaffolding only; v0.2 may add observation recording for live citation-state tracking.
+- Cross-product enforcement. Per DM-6 RATIFIED, this waits for SIP v1.0.
+- Curator subcommand integration. When Curator's CLI gains a plugin-extension API, this CLI can register as `curator citation sweep` rather than the standalone `curator-citation sweep`.
 
 ---
 

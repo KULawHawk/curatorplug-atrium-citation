@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "curatorplug-atrium-citation"
-version = "0.1.0a0"
+version = "0.1.0"
 description = "Constitutional compliance plugin for Curator (Atrium Principle 3 verification: Citation Chain Preservation)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,7 +22,7 @@ keywords = [
     "provenance",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Environment :: Plugins",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -54,6 +54,10 @@ dependencies = [
     # loguru for the plugin's debug logging. Curator already requires
     # this transitively but listing it makes the plugin standalone-installable.
     "loguru>=0.7",
+    # typer for the curator-citation CLI's sweep + status subcommands.
+    # Curator itself uses typer so this dependency is non-additive in
+    # practice for users who already have Curator installed.
+    "typer>=0.9",
 ]
 
 [project.optional-dependencies]
@@ -74,6 +78,14 @@ dev = [
 # "missing positional argument" errors. See atrium-safety's plugin.py
 # for the full story; the same applies here.
 atrium_citation = "curatorplug.atrium_citation.plugin:plugin"
+
+[project.scripts]
+# Console script for the CLI. Curator's own CLI doesn't (as of v1.4.0)
+# expose a plugin-extension hook for subcommands, so atrium-citation
+# ships its own ``curator-citation`` console script per DM-3 RATIFIED.
+# When Curator gains a CLI extension API (TBD post-v1.5.0), this can be
+# rewritten as a ``curator citation sweep`` subcommand.
+curator-citation = "curatorplug.atrium_citation.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/KULawHawk/curatorplug-atrium-citation"

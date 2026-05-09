@@ -12,7 +12,7 @@ import pytest
 def test_module_imports():
     """The plugin package imports cleanly."""
     import curatorplug.atrium_citation
-    assert curatorplug.atrium_citation.__version__ == "0.1.0a0"
+    assert curatorplug.atrium_citation.__version__ == "0.1.0"
 
 
 def test_plugin_module_imports():
