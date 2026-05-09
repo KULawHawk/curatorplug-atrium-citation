@@ -2,6 +2,68 @@
 
 All notable changes to `curatorplug-atrium-citation` are documented here. Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) with semver versioning where reasonable.
 
+## [0.2.0] — 2026-05-09 — Cross-source filter (DM-2 RATIFIED finally honored)
+
+**Headline:** v0.2 implements the cross-source filter that DM-2 RATIFIED 2026-05-08 specified but v0.1 couldn't deliver. Curator v1.6.1 (also 2026-05-09) made `migration.move` and `migration.copy` audit details schema-symmetric across all four emission paths (`cross_source` / `src_source_id` / `dst_source_id` now always present). With reliable cross-source data in audit details, the citation sweep now filters to genuine cross-source events by default — same-source moves preserve lineage trivially via curator_id constancy and aren't citation gaps.
+
+### DMs ratified for v0.2 (2026-05-09)
+
+* **DM-7** — Legacy events (Curator < v1.6.1, no `cross_source` key): treated as cross-source (pessimistic; err toward visibility per Constitution Principle 4).
+* **DM-8** — Default filter mode: `cross-source-only`. Honors DM-2 RATIFIED's actual intent.
+* **DM-9** — CLI opt-out flag: `--all-events` (boolean). Gets v0.1-style behavior.
+* **DM-10** — `CitationSweep(...)` constructor backward compat: new `cross_source_only=True` kwarg with default matching DM-8.
+* **DM-11** — New `compliance.citation_sweep_completed` audit-event details: `filter_mode: str` and `events_filtered_same_source: int`.
+
+Full design doc: `DESIGN_V0_2.md` (committed `8513a58`).
+
+### Added
+
+* **`CitationSweep.cross_source_only` kwarg** (default `True`) — controls whether the sweep filters out same-source events (`details["cross_source"] is False`). When `True` and the event has `cross_source: False`, the sweep skips it and increments `report.events_filtered_same_source`.
+* **`SweepReport.events_filtered_same_source`** field (int, default 0) — transparency metric: how many same-source events the filter excluded vs. examined.
+* **`SweepReport.filter_mode`** field (str, default `"cross-source-only"`) — string label for the mode the sweep ran in. Persisted in audit details so future queries / dashboards can reconstruct sweep behavior.
+* **`SweepReport.summary_dict()`** updated to include both new fields.
+* **`curator-citation sweep --all-events`** CLI flag — boolean opt-in for v0.1-style "flag every migration event" behavior. Default unflagged = cross-source-only.
+* **CLI summary output** updated to print `filtered same-source: N` and `mode: cross-source-only|all-events` alongside the existing event counts and gap totals.
+* **12 new unit tests** in `tests/unit/test_sweep.py` (`TestV02DefaultConstructor`, `TestV02CrossSourceFilter`, `TestV02LegacyEvents`, `TestV02AllEventsMode`, `TestV02ReportSchema`):
+  * Default kwarg is `True`; explicit kwarg can disable.
+  * Filter skips events with `cross_source: False` and counts them in `events_filtered_same_source`.
+  * Filter includes events with `cross_source: True`.
+  * Filter handles mixed-event streams correctly (only cross-source flagged).
+  * Filter applies to both `migration.move` AND `migration.copy` actions.
+  * Legacy events without `cross_source` key treated as cross-source (DM-7).
+  * Legacy events WITH lineage edges still don't get flagged.
+  * `--all-events` mode flags same-source events (v0.1 behavior).
+  * `filter_mode` field correctly set to `cross-source-only` or `all-events`.
+  * `summary_dict()` includes both new v0.2 fields.
+  * `events_filtered_same_source` count reflects filtered events accurately.
+
+### Changed
+
+* **`sweep.py` module docstring** updated to document v0.2 behavior, mark v0.1 design note as superseded, and explain DM-7 and DM-8 with their ratification dates.
+* **`CitationSweep.run()`** now sets `report.filter_mode` based on its `cross_source_only` kwarg before returning.
+* **`CitationSweep._examine_event()`** gains the cross-source filter check before the lineage-edge query. Filter logic: if `cross_source_only` is True AND `details["cross_source"]` is False, skip with `events_filtered_same_source += 1`. Legacy events (no `cross_source` key) fall through to the lineage check (DM-7 pessimistic default).
+* **`tests/unit/test_plugin.py::test_module_imports`** updated to expect `__version__ == "0.2.0"`.
+* **`__init__.py`** version bumped 0.1.0 → 0.2.0.
+* **`pyproject.toml`** version bumped 0.1.0 → 0.2.0.
+
+### Compatibility
+
+* **Behavior change is intentional and one-directional.** v0.2 reports STRICTLY FEWER gaps than v0.1 on the same data — it can never invent gaps that didn't exist before. Users who relied on v0.1's full noise level can opt back in via `--all-events`.
+* **Library API addition only.** `CitationSweep(...)` accepts an additional kwarg with default; no removed args, no renamed args. Existing v0.1 callers continue to work unchanged (and now get the v0.2 default behavior, which matches DM-2 RATIFIED's original intent).
+* **47/47 plugin tests pass** (35 from v0.1 + 12 new v0.2 tests). One test (`test_module_imports`) updated for the version bump but otherwise the v0.1 test set is unchanged.
+
+### What's now unblocked
+
+* Constitution Principle 3 verification at scale: users running periodic sweeps on production audit logs no longer get drowned in same-source-move noise. Real citation gaps surface clearly.
+* Future cross-product work (Atrium SIP-level): with the `src_source_id` / `dst_source_id` keys also in details (Curator v1.6.1), a future v0.3 can refine the sweep to surface specific cross-product flow patterns (e.g., `local → gdrive:research_archive` flows that warrant Conclave-style provenance metadata).
+
+### Out of scope (deferred to v0.3+)
+
+* New audit hookspec for source-id-aware writes outside `MigrationService` (third-party plugins writing via `curator_source_write` directly).
+* Plugin-managed lineage edge auto-creation (v0.1 explicitly ruled this out as "papering over").
+* Cross-product propagation checks (Atrium SIP-level concern).
+* Soft-enforcement mode (DM-1 RATIFIED advisory; no v0.2 reason to revisit).
+
 ## [0.1.0] — 2026-05-08 — Initial release (P1 implementation)
 
 **Headline:** First functional release. The deferred citation-chain sweep is implemented, the `curator-citation` CLI is shipped, audit events are emitted to Curator's audit log per DM-4 RATIFIED, and 34/34 unit tests pass. v0.1 ships with all six DMs ratified by Jake Leese 2026-05-08.

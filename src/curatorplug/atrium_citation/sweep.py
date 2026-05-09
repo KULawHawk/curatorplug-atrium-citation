@@ -5,23 +5,34 @@ RATIFIED 2026-05-08. It walks Curator's audit log + lineage repository at
 sweep time (not at write time) and reports files that were moved or copied
 through a migration but lack a corresponding inbound lineage edge.
 
-DESIGN NOTE on scope vs. DM-2:
+DESIGN NOTE on scope vs. DM-2 (UPDATED for v0.2):
 DM-2 RATIFIED says "cross-source writes only" should require lineage edges.
-However, the ``migration.move`` and ``migration.copy`` audit details that
-Curator's MigrationService emits do NOT include a ``cross_source`` flag, only
-``src_path``, ``dst_path``, ``size``, ``xxhash3_128``. Determining
-cross-source-ness retroactively from audit logs would require correlating
-each path to a registered source's root path -- doable but brittle.
+v0.1 was unable to honor this directly: only the cross-source phase 2
+emission path produced ``cross_source: True`` in audit details; the other
+three migration emission paths (phase 1 same-source, phase 1 cross-source,
+phase 2 same-source) emitted nothing. Filtering on a partially-populated
+field would have produced false negatives. v0.1 took the conservative path
+of flagging every migration event, accepting the noise as a workaround.
 
-For v0.1 we adopt a more conservative invariant: every ``migration.move`` or
-``migration.copy`` event SHOULD have a corresponding inbound lineage edge for
-its ``entity_id`` (the file's curator_id). Same-source moves between
-registered locations also benefit from lineage tracking (Constitution
-Principle 3 says lineage chains "must survive every transformation," not
-just cross-source ones). This may surface false positives for legitimate
-same-source operations that intentionally don't track lineage; v0.2 can
-refine the cross-source filter once we have actual data on what users
-encounter.
+Curator v1.6.1 (2026-05-09) closed that gap: every migration.move and
+migration.copy audit event now carries ``cross_source``, ``src_source_id``,
+and ``dst_source_id`` keys uniformly. v0.2 of this plugin uses that flag
+to honor DM-2 RATIFIED's actual intent.
+
+FILTER MODES (v0.2, DM-8 RATIFIED 2026-05-09):
+* ``cross_source_only=True`` (default): skip events where details say
+  ``cross_source: False``. Same-source moves preserve lineage trivially
+  via curator_id constancy and don't represent provenance gaps.
+* ``cross_source_only=False`` (opt-in via CLI ``--all-events``): flag
+  every migration event regardless of cross_source flag. Matches v0.1
+  behavior.
+
+LEGACY EVENTS (v0.2, DM-7 RATIFIED 2026-05-09):
+Audit events from Curator < v1.6.1 lack the cross_source key entirely.
+When ``cross_source_only=True``, these legacy events are treated as
+cross-source and flagged (pessimistic / err toward visibility), since
+false negatives silently hide citation gaps which violates Constitution
+Principle 4 (No Silent Failures).
 
 The sweep is OBSERVATION ONLY (DM-1 RATIFIED advisory mode). It NEVER
 modifies files or repository state -- it queries, classifies, and reports.
@@ -83,19 +94,27 @@ class SweepReport:
             audit events the sweep walked.
         files_with_lineage: number of those files that had at least one
             inbound lineage edge (no gap).
+        events_filtered_same_source: number of same-source events the
+            cross_source_only filter excluded from analysis (v0.2; DM-11).
+            Always 0 when sweep ran with cross_source_only=False.
         gaps: list of CitationGap entries -- files that lacked any inbound
             lineage edge despite having a migration audit event.
         errors: list of (curator_id, error_message) for files where the
             sweep failed to inspect (e.g., DB error). Always empty in
             normal operation.
+        filter_mode: which mode the sweep ran in: 'cross-source-only' or
+            'all-events' (v0.2; DM-11). Set by CitationSweep.run() based
+            on its constructor kwarg.
     """
 
     started_at: datetime
     completed_at: datetime | None = None
     migration_events_examined: int = 0
     files_with_lineage: int = 0
+    events_filtered_same_source: int = 0  # v0.2 DM-11
     gaps: list[CitationGap] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)
+    filter_mode: str = "cross-source-only"  # v0.2 DM-11
 
     @property
     def gap_count(self) -> int:
@@ -115,8 +134,10 @@ class SweepReport:
             "duration_seconds": self.duration_seconds,
             "migration_events_examined": self.migration_events_examined,
             "files_with_lineage": self.files_with_lineage,
+            "events_filtered_same_source": self.events_filtered_same_source,  # v0.2
             "gap_count": self.gap_count,
             "error_count": len(self.errors),
+            "filter_mode": self.filter_mode,  # v0.2
         }
 
 
@@ -133,6 +154,13 @@ class CitationSweep:
         audit_limit: maximum migration events to examine in one sweep.
             Defaults to 100_000 (effectively all). Lower values make the
             sweep cheaper but may miss older events.
+        cross_source_only: if True (v0.2 default per DM-8), skip events
+            whose audit details say ``cross_source: False`` (same-source
+            migrations preserve lineage trivially via curator_id
+            constancy). Legacy events from Curator < v1.6.1 lack the
+            cross_source key and are treated as cross-source per DM-7
+            (pessimistic; err toward visibility). Set to False for v0.1-
+            compatible behavior of flagging every migration event.
 
     Example:
         >>> from curator.cli.runtime import build_runtime
@@ -148,10 +176,12 @@ class CitationSweep:
         lineage_repo: Any,
         *,
         audit_limit: int = 100_000,
+        cross_source_only: bool = True,
     ) -> None:
         self.audit_repo = audit_repo
         self.lineage_repo = lineage_repo
         self.audit_limit = audit_limit
+        self.cross_source_only = cross_source_only
 
     def run(self) -> SweepReport:
         """Execute the sweep and return a populated report.
@@ -162,7 +192,12 @@ class CitationSweep:
         report's summary) after. This separation keeps the sweep pure
         (input -> output, no side effects) and makes it easy to test.
         """
-        report = SweepReport(started_at=datetime.now(timezone.utc))
+        report = SweepReport(
+            started_at=datetime.now(timezone.utc),
+            filter_mode=(
+                "cross-source-only" if self.cross_source_only else "all-events"
+            ),
+        )
 
         try:
             # Collect all migration.* events for both move and copy actions.
@@ -218,6 +253,21 @@ class CitationSweep:
             report.errors.append((event.entity_id, f"invalid UUID: {exc}"))
             return
 
+        # v0.2: cross-source-only filter (DM-7 + DM-8 RATIFIED 2026-05-09)
+        details = event.details or {}
+        if self.cross_source_only:
+            if "cross_source" in details:
+                if details["cross_source"] is False:
+                    # Genuine same-source event from Curator >= v1.6.1.
+                    # Lineage is preserved trivially via curator_id
+                    # constancy -- not a citation gap.
+                    report.events_filtered_same_source += 1
+                    return
+                # else: cross_source is True -- proceed to lineage check
+            # else: legacy event (Curator < v1.6.1, no cross_source key).
+            # DM-7 RATIFIED: treat as cross-source (pessimistic; err toward
+            # visibility). Continue to lineage check.
+
         try:
             inbound_edges = self.lineage_repo.get_edges_to(curator_id)
         except Exception as exc:  # noqa: BLE001 - we want to capture ANY storage failure
@@ -229,7 +279,6 @@ class CitationSweep:
             return
 
         # Gap: this file has a migration event but no inbound lineage edge.
-        details = event.details or {}
         gap = CitationGap(
             curator_id=curator_id,
             audit_action=event.action,

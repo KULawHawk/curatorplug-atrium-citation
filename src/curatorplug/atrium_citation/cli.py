@@ -89,13 +89,28 @@ def sweep(
             "archived DB. Default: emit all three actions per DM-4."
         ),
     ),
+    all_events: bool = typer.Option(
+        False,
+        "--all-events",
+        help=(
+            "Flag all migration events including same-source. Opts out "
+            "of v0.2's default cross-source-only filter (matches v0.1 "
+            "behavior). Per DM-8 RATIFIED 2026-05-09, the sweep filters "
+            "to cross-source events by default since same-source moves "
+            "preserve lineage trivially via curator_id constancy."
+        ),
+    ),
 ) -> None:
     """Run a citation-chain sweep and print the report."""
     rt = _build_runtime(db)
     audit_repo = rt.audit_repo
     lineage_repo = rt.lineage_repo
 
-    sweeper = CitationSweep(audit_repo, lineage_repo, audit_limit=limit)
+    sweeper = CitationSweep(
+        audit_repo, lineage_repo,
+        audit_limit=limit,
+        cross_source_only=not all_events,  # v0.2 DM-8 + DM-9
+    )
 
     if not no_audit:
         emit_sweep_started(audit_repo, audit_limit=limit)
@@ -114,7 +129,9 @@ def sweep(
         f"\nCitation sweep completed in {report.duration_seconds:.2f}s "
         f"(events examined: {report.migration_events_examined}, "
         f"with lineage: {report.files_with_lineage}, "
-        f"gaps: {report.gap_count}, errors: {len(report.errors)})"
+        f"filtered same-source: {report.events_filtered_same_source}, "
+        f"gaps: {report.gap_count}, errors: {len(report.errors)}, "
+        f"mode: {report.filter_mode})"
     )
 
     if report.gaps and not quiet:

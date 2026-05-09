@@ -39,8 +39,24 @@ def _make_audit_event(
     src_path: str = "/old/path.txt",
     dst_path: str = "/new/path.txt",
     occurred_at: datetime | None = None,
+    cross_source: bool | None = None,
+    src_source_id: str | None = None,
+    dst_source_id: str | None = None,
 ) -> SimpleNamespace:
-    """Construct a stub object that quacks like a Curator AuditEntry."""
+    """Construct a stub object that quacks like a Curator AuditEntry.
+
+    v0.2: ``cross_source`` / ``src_source_id`` / ``dst_source_id`` mirror
+    the Curator v1.6.1 schema-symmetric audit details. When ``cross_source``
+    is None (default), the resulting event has NO cross_source key in
+    details -- simulates a legacy event from Curator < v1.6.1.
+    """
+    details = {"src_path": src_path, "dst_path": dst_path}
+    if cross_source is not None:
+        details["cross_source"] = cross_source
+    if src_source_id is not None:
+        details["src_source_id"] = src_source_id
+    if dst_source_id is not None:
+        details["dst_source_id"] = dst_source_id
     return SimpleNamespace(
         audit_id=audit_id,
         actor="curator.migrate",
@@ -48,7 +64,7 @@ def _make_audit_event(
         entity_type="file",
         entity_id=str(curator_id),
         occurred_at=occurred_at or datetime.now(timezone.utc),
-        details={"src_path": src_path, "dst_path": dst_path},
+        details=details,
     )
 
 
@@ -394,3 +410,211 @@ def test_audit_limit_passed_through_to_audit_repo_query():
     assert all(call.get("limit") == 42 for call in audit.query_calls)
     actions_queried = {call.get("action") for call in audit.query_calls}
     assert actions_queried == {"migration.move", "migration.copy"}
+
+
+# ===========================================================================
+# v0.2: cross-source filter (DM-7 + DM-8 + DM-10 + DM-11 RATIFIED 2026-05-09)
+# ===========================================================================
+
+
+class TestV02DefaultConstructor:
+    """DM-10: cross_source_only kwarg defaults to True."""
+
+    def test_default_kwarg_is_cross_source_only_true(self):
+        sweeper = CitationSweep(StubAuditRepo([], []), StubLineageRepo())
+        assert sweeper.cross_source_only is True
+
+    def test_explicit_kwarg_can_disable_filter(self):
+        sweeper = CitationSweep(
+            StubAuditRepo([], []), StubLineageRepo(),
+            cross_source_only=False,
+        )
+        assert sweeper.cross_source_only is False
+
+
+class TestV02CrossSourceFilter:
+    """DM-7 + DM-8: cross-source-only filter behavior."""
+
+    def test_filter_skips_same_source_events(self):
+        """Events with cross_source: False are filtered out and counted
+        in events_filtered_same_source."""
+        cid = uuid4()
+        same_source = _make_audit_event(
+            audit_id=1, curator_id=cid,
+            cross_source=False,
+            src_source_id="local", dst_source_id="local",
+        )
+        audit = StubAuditRepo(move_events=[same_source], copy_events=[])
+        lineage = StubLineageRepo()  # no edges
+
+        report = CitationSweep(
+            audit, lineage, cross_source_only=True,
+        ).run()
+
+        assert report.events_filtered_same_source == 1
+        assert report.gap_count == 0  # NOT flagged as a gap
+        assert report.files_with_lineage == 0
+        # And lineage was never even queried for the filtered event
+        assert len(lineage.get_calls) == 0
+
+    def test_filter_includes_cross_source_events(self):
+        """Events with cross_source: True are NOT filtered."""
+        cid = uuid4()
+        cross_source = _make_audit_event(
+            audit_id=1, curator_id=cid,
+            cross_source=True,
+            src_source_id="local", dst_source_id="gdrive:src_drive",
+        )
+        audit = StubAuditRepo(move_events=[cross_source], copy_events=[])
+        lineage = StubLineageRepo()  # no edges -> gap
+
+        report = CitationSweep(
+            audit, lineage, cross_source_only=True,
+        ).run()
+
+        assert report.events_filtered_same_source == 0
+        assert report.gap_count == 1
+        assert report.gaps[0].curator_id == cid
+
+    def test_filter_handles_mixed_events(self):
+        """Filter correctly partitions a mixed stream of events."""
+        same_cid = uuid4()
+        cross_cid = uuid4()
+        events = [
+            _make_audit_event(
+                audit_id=1, curator_id=same_cid,
+                cross_source=False, src_source_id="local", dst_source_id="local",
+            ),
+            _make_audit_event(
+                audit_id=2, curator_id=cross_cid,
+                cross_source=True,
+                src_source_id="local", dst_source_id="gdrive:x",
+            ),
+        ]
+        audit = StubAuditRepo(move_events=events, copy_events=[])
+        lineage = StubLineageRepo()  # no edges
+
+        report = CitationSweep(
+            audit, lineage, cross_source_only=True,
+        ).run()
+
+        assert report.events_filtered_same_source == 1
+        assert report.gap_count == 1  # only the cross-source event
+        assert report.gaps[0].curator_id == cross_cid
+
+    def test_filter_applies_to_both_move_and_copy_actions(self):
+        """Same-source migration.copy events are also filtered."""
+        copy_cid = uuid4()
+        events = [
+            _make_audit_event(
+                audit_id=1, curator_id=copy_cid,
+                action="migration.copy",
+                cross_source=False, src_source_id="local", dst_source_id="local",
+            ),
+        ]
+        audit = StubAuditRepo(move_events=[], copy_events=events)
+        lineage = StubLineageRepo()
+
+        report = CitationSweep(
+            audit, lineage, cross_source_only=True,
+        ).run()
+
+        assert report.events_filtered_same_source == 1
+        assert report.gap_count == 0
+
+
+class TestV02LegacyEvents:
+    """DM-7: legacy events (no cross_source key) treated as cross-source."""
+
+    def test_legacy_event_without_cross_source_field_treated_as_cross_source(self):
+        """Pessimistic default: missing cross_source key -> flag if no
+        lineage edge. Errs toward visibility per DM-7."""
+        cid = uuid4()
+        # No cross_source key in details (legacy from Curator < v1.6.1)
+        legacy = _make_audit_event(audit_id=1, curator_id=cid)
+        audit = StubAuditRepo(move_events=[legacy], copy_events=[])
+        lineage = StubLineageRepo()  # no edges -> gap
+
+        report = CitationSweep(
+            audit, lineage, cross_source_only=True,
+        ).run()
+
+        assert report.events_filtered_same_source == 0
+        assert report.gap_count == 1
+        assert report.gaps[0].curator_id == cid
+
+    def test_legacy_event_with_lineage_edge_not_flagged(self):
+        """Legacy event WITH inbound edge: not a gap; counts as having lineage."""
+        cid = uuid4()
+        legacy = _make_audit_event(audit_id=1, curator_id=cid)
+        audit = StubAuditRepo(move_events=[legacy], copy_events=[])
+        lineage = StubLineageRepo(edges_by_to={cid: ["some_edge"]})
+
+        report = CitationSweep(
+            audit, lineage, cross_source_only=True,
+        ).run()
+
+        assert report.gap_count == 0
+        assert report.files_with_lineage == 1
+
+
+class TestV02AllEventsMode:
+    """cross_source_only=False reverts to v0.1 'flag everything' behavior."""
+
+    def test_all_events_mode_includes_same_source_events(self):
+        cid = uuid4()
+        same_source = _make_audit_event(
+            audit_id=1, curator_id=cid,
+            cross_source=False,
+            src_source_id="local", dst_source_id="local",
+        )
+        audit = StubAuditRepo(move_events=[same_source], copy_events=[])
+        lineage = StubLineageRepo()  # no edges -> gap
+
+        report = CitationSweep(
+            audit, lineage, cross_source_only=False,
+        ).run()
+
+        # In all-events mode, same-source events DO get flagged
+        assert report.events_filtered_same_source == 0
+        assert report.gap_count == 1
+        assert report.gaps[0].curator_id == cid
+
+
+class TestV02ReportSchema:
+    """DM-11: SweepReport gains filter_mode + events_filtered_same_source fields."""
+
+    def test_default_run_filter_mode_is_cross_source_only(self):
+        report = CitationSweep(
+            StubAuditRepo([], []), StubLineageRepo(),
+        ).run()
+        assert report.filter_mode == "cross-source-only"
+
+    def test_all_events_run_filter_mode_is_all_events(self):
+        report = CitationSweep(
+            StubAuditRepo([], []), StubLineageRepo(),
+            cross_source_only=False,
+        ).run()
+        assert report.filter_mode == "all-events"
+
+    def test_summary_dict_includes_v02_fields(self):
+        report = CitationSweep(
+            StubAuditRepo([], []), StubLineageRepo(),
+        ).run()
+        d = report.summary_dict()
+        assert "filter_mode" in d
+        assert "events_filtered_same_source" in d
+        assert d["filter_mode"] == "cross-source-only"
+        assert d["events_filtered_same_source"] == 0
+
+    def test_summary_dict_reflects_filtered_count(self):
+        cid = uuid4()
+        ss = _make_audit_event(
+            audit_id=1, curator_id=cid,
+            cross_source=False,
+            src_source_id="local", dst_source_id="local",
+        )
+        audit = StubAuditRepo(move_events=[ss], copy_events=[])
+        report = CitationSweep(audit, StubLineageRepo()).run()
+        d = report.summary_dict()
+        assert d["events_filtered_same_source"] == 1
